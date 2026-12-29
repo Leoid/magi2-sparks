@@ -33,7 +33,7 @@ endorsement.
 | `tools/wserver.py`, `tools/smoke.py`, `tools/gemm_bench.py`, `tools/moe_bench.py` | Weight server, cluster smoke test, two small benchmarks. |
 | `spark/` | Launcher scripts, cluster settings example, a ComfyUI node and app workflows. |
 | `tests/` | Offline checks on a tiny random model. |
-| `assets/spark-fox.jpg` | Frames of a test clip made with this port. |
+| `assets/spark-shot1.gif`, `assets/spark-shot1.mp4` | A test clip made with this port (model output), and a silent preview of it. |
 | `MODIFICATIONS.md` | This file. |
 
 Nothing else was changed.

@@ -12,9 +12,12 @@ Spark class machines** (GB10, 128 GB unified memory each) joined by their RoCE l
 It is a draft from one setup. It works on my four machines; I have not tried it anywhere else, and parts of it are
 rough. I am sharing it in case it saves someone some time. Corrections are welcome.
 
-![frames of a test clip](assets/spark-fox.jpg)
+[![a 15 s clip made with this port](assets/spark-shot1.gif)](assets/spark-shot1.mp4)
 
-*Frames of a 5 s, 896x512, 12.5 fps test clip made with this port.*
+*A 15 s, 896x512, 12.5 fps clip made with this port on four Sparks (all 4-bit weights, one reference image, about
+32 minutes of generating). The preview is silent and at half the frame rate; [the clip itself](assets/spark-shot1.mp4)
+has sound. It is a fan-made test: the characters belong to their respective owners, and nothing here is affiliated with
+or endorsed by them.*
 
 ## What it does
 

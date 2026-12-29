@@ -31,7 +31,8 @@ endorsement.
 | `inference/infra/prof.py` | Per-step timing. |
 | `configs/magi2-spark.json` | Paths for the packed checkpoint. |
 | `tools/wserver.py`, `tools/smoke.py`, `tools/gemm_bench.py`, `tools/moe_bench.py` | Weight server, cluster smoke test, two small benchmarks. |
-| `spark/` | Launcher scripts, cluster settings example, a ComfyUI node and app workflows. |
+| `spark/` | Launcher scripts, cluster settings example, a ComfyUI node (`comfy-magi2/`), its two app-mode workflows (`workflows/`) and their generator. |
+| `assets/comfyui-app.png` | Screenshot of the text-to-video app. |
 | `tests/` | Offline checks on a tiny random model. |
 | `assets/spark-shot1.gif`, `assets/spark-shot1.mp4` | A test clip made with this port (model output), and a silent preview of it. |
 | `MODIFICATIONS.md` | This file. |

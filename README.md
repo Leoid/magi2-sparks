@@ -38,6 +38,7 @@ The release expects eight large GPUs and the 965 GB bf16 checkpoint. Four Sparks
 - **A direct text-encoder loader** (safetensors straight to the GPU), about 30 s instead of about 4 minutes here.
 - **Optional mixed precision.** A folder may hold a full-precision file of the non-expert weights beside the 4-bit
   shards (the first file to name a tensor wins). See "Mixed-precision weights" below.
+- **A ComfyUI node and two app-mode workflows** (see "ComfyUI app" below).
 - **A low-memory stop.** On unified memory, running out can freeze the machine, so the launcher stops the run when any
   Spark falls under 3 GB free.
 
@@ -107,10 +108,22 @@ Prompt enhancement is off (`--no-enhance`); it needs an outside LLM. The upstrea
 trained on long structured captions, and in my tests writing the prompt in that format by hand (see
 `assets/sample_000.txt`) made a large difference. Reference images work through `reference_groups` in a samples file.
 
-`spark/comfy-magi2/` is a ComfyUI node that runs `~/magi2.sh` and returns the clip, and `spark/mkmagi.py` writes two
-simple app-mode workflows for it. They come from my own ComfyUI, which also hosts another multi-Spark model, so treat
-them as an example to adapt. The copy here saves with the stock SaveVideo node instead of my own, and that change is
-also not run yet.
+## ComfyUI app
+
+![the MAGI-2 text-to-video app in ComfyUI](assets/comfyui-app.png)
+
+`spark/comfy-magi2/` is a ComfyUI node that runs `~/magi2.sh` and returns the clip. It does not load MAGI-2 into
+ComfyUI; ComfyUI only has to run on the head Spark.
+
+1. Copy `spark/comfy-magi2/` into ComfyUI's `custom_nodes/` and restart ComfyUI.
+2. Copy the two files in [`spark/workflows/`](spark/workflows) into `user/default/workflows/` of your ComfyUI, or open
+   them from the workflow menu: "MAGI-2 Text to video" and "MAGI-2 Image to video". They open in app mode, one simple
+   screen each (prompt, seconds, resolution, frame rate, shape, weights, seed). `spark/mkmagi.py` regenerates them.
+
+The node and the apps come from my own ComfyUI (0.42.3), which also hosts another multi-Spark model, so treat them as
+an example to adapt. I use them daily with my own save node; the copy here uses the stock SaveVideo node instead. With
+that change the workflow opens in app mode without node errors (the screenshot), but I have not yet run a clip through
+it.
 
 ## Mixed-precision weights
 

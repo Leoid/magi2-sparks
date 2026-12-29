@@ -14,20 +14,19 @@ def build(name, image):
     wid = str(uuid.uuid4())
     gen = {"id": 1, "type": "MAGI2Generate", "pos": [420, 120], "size": [460, 420], "flags": {}, "order": 1, "mode": 0,
            "inputs": [widget("prompt", "STRING", "Prompt"),
-                      widget("seconds", "FLOAT", "Clip length in seconds (2 to 15)"),
-                      widget("resolution", "COMBO", "Resolution (720p is much slower and needs the 4-bit weights)"),
-                      widget("frame_rate", "COMBO", "Frames per second (25 is smoother and slower)"),
+                      widget("seconds", "FLOAT", "Seconds (2 to 15)"),
+                      widget("resolution", "COMBO", "Resolution"),
+                      widget("frame_rate", "COMBO", "Frames per second"),
                       widget("shape", "COMBO", "Shape"),
-                      widget("weights", "COMBO", "Weights (mixed precision is the best; use 4-bit for 720p or 25 fps)"),
-                      widget("seed", "INT", "Seed (change it for a different take)"),
+                      widget("weights", "COMBO", "Weights"),
+                      widget("seed", "INT", "Seed"),
                       {"name": "first_frame", "type": "IMAGE", "shape": 7, "link": 2 if image else None}],
            "outputs": [{"name": "video", "type": "VIDEO", "links": [1]}],
            "properties": {"Node name for S&R": "MAGI2Generate"},
            "widgets_values": [PROMPT_I if image else PROMPT_T, 5.0, "540p", "12.5", "16:9",
                               "Mixed precision (best quality)", 42, "randomize"]}
     save = {"id": 2, "type": "SaveVideo", "pos": [940, 120], "size": [640, 520], "flags": {}, "order": 2, "mode": 0,
-            "inputs": [{"name": "video", "type": "VIDEO", "link": 1}, widget("filename_prefix", "STRING"),
-                       widget("format", "COMBO"), widget("codec", "COMBO")],
+            "inputs": [{"name": "video", "type": "VIDEO", "link": 1}],
             "outputs": [],
             "properties": {"Node name for S&R": "SaveVideo"}, "widgets_values": ["video/MAGI2", "auto", "auto"]}
     nodes, links = [gen, save], [[1, 1, 0, 2, 0, "VIDEO"]]
@@ -39,11 +38,11 @@ def build(name, image):
                 "properties": {"Node name for S&R": "LoadImage"}, "widgets_values": ["fox_first.png", "image"]}
         nodes.insert(0, load); links.append([2, 3, 0, 1, 7, "IMAGE"])
         fields.append((3, "image", "First frame"))
-    fields += [(1, "prompt", "Prompt"), (1, "seconds", "Clip length in seconds (2 to 15)"),
-               (1, "resolution", "Resolution (720p is much slower and needs the 4-bit weights)"),
-               (1, "frame_rate", "Frames per second (25 is smoother and slower)"), (1, "shape", "Shape"),
-               (1, "weights", "Weights (mixed precision is the best; use 4-bit for 720p or 25 fps)"),
-               (1, "seed", "Seed (change it for a different take)")]
+    fields += [(1, "prompt", "Prompt"), (1, "seconds", "Seconds (2 to 15)"),
+               (1, "resolution", "Resolution"),
+               (1, "frame_rate", "Frames per second"), (1, "shape", "Shape"),
+               (1, "weights", "Weights"),
+               (1, "seed", "Seed")]
     d = {"id": wid, "revision": 0, "last_node_id": 3, "last_link_id": 2, "nodes": nodes, "links": links, "groups": [],
          "definitions": {"subgraphs": []}, "config": {},
          "extra": {"linearMode": True, "linearData": {"inputs": [["%s:%s:%s" % (wid, n, w), label] for n, w, label in fields], "outputs": [2]}},

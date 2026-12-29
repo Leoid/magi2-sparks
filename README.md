@@ -121,7 +121,7 @@ ComfyUI; ComfyUI only has to run on the head Spark.
    screen each (prompt, seconds, resolution, frame rate, shape, weights, seed). `spark/mkmagi.py` regenerates them.
 
 The node and the apps come from my own ComfyUI (0.42.3), which also hosts another multi-Spark model, so treat them as
-an example to adapt. I use them daily with my own save node; the copy here uses the stock SaveVideo node instead. With
+an example to adapt. I have run them with my own save node; the copy here uses the stock SaveVideo node instead. With
 that change the workflow opens in app mode without node errors (the screenshot), but I have not yet run a clip through
 it.
 

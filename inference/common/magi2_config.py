@@ -66,6 +66,9 @@ class MoEConfig(BaseModel):
 
 
 class ModelConfig(BaseModel):
+    # Set by the loader (4-Spark port): the routed experts / the other ("dense") weights are packed NVFP4.
+    nvfp4: bool = False
+    nvfp4_dense: bool = False
     num_layers: int = 40
     hidden_size: int = 6144
     head_dim: int = 128

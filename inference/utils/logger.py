@@ -17,6 +17,7 @@ def print_rank_0(message, *args, **kwargs):
             return
     elif int(os.getenv("RANK", "0")) != 0:
         return
+    kwargs.setdefault("flush", True)
     print(message, *args, **kwargs)
 
 

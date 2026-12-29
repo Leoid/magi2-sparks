@@ -59,6 +59,13 @@ def parse_args():
     p.add_argument("--no-enhance", action="store_true", help="Skip prompt enhancement.")
     p.add_argument("--output", default="output", help="Output directory.")
     p.add_argument("--skip-existing", action="store_true", help="Skip samples whose mp4 exists (resume a batch).")
+    p.add_argument(
+        "--stage",
+        choices=["all", "encode", "generate"],
+        default="all",
+        help='4-Spark port: "encode" (one process) writes each sample\'s conditions to <output>/.cond/, '
+        '"generate" (every rank) reads them. "all" is the release\'s single run.',
+    )
     return p.parse_args()
 
 
@@ -99,9 +106,13 @@ def main():
     ec = config.evaluation_config
     if args.video_decoder:
         ec.video_decoder = args.video_decoder
-    pipeline = Magi2Pipeline(config, device)
+    if args.stage == "encode":
+        # One process with the whole memory to itself: straight to the GPU, no second copy on the host.
+        ec.offload_text_encoder = False
+    pipeline = Magi2Pipeline(config, device, stage=args.stage)
 
-    for idx, sample in enumerate(_samples(args)):
+    samples = _samples(args)
+    for idx, sample in enumerate(samples):
         prompt = _prompt(sample["prompt_file"]) if sample.get("prompt_file") else sample.get("prompt")
         if not prompt:
             raise ValueError(f"sample {idx} has no prompt")
@@ -118,14 +129,20 @@ def main():
         )
         name = sample.get("name", f"sample_{idx:03d}")
         output_path = os.path.join(args.output, f"{name}.mp4")
+        cond_path = os.path.join(args.output, ".cond", f"{name}.pt")
         if args.skip_existing and os.path.exists(output_path):
             print_rank_0(f"[magi2] sample {idx + 1} ({name}) exists, skipped")
+            continue
+        if args.stage == "encode":
+            pipeline.encode_to(request, cond_path)
             continue
         print_rank_0(
             f"[magi2] sample {idx + 1} ({name}): {request.resolution} {request.aspect_ratio} {request.fps:g} fps "
             f"{request.seconds:g}s"
         )
-        pipeline.run(request, output_path)
+        pipeline.run(
+            request, output_path, cond_path if args.stage == "generate" else None, last=idx == len(samples) - 1
+        )
 
     if dist.is_initialized():
         dist.destroy_process_group()

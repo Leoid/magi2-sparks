@@ -2,6 +2,9 @@
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
+# Modified for the 4-Spark port: the run can be split in two stages ("encode", then "generate"), because one Spark
+# cannot hold the text encoder beside its share of the transformer.
+
 """MAGI-2 end to end: prompt (+ first frame, + references) -> video and audio latents -> mp4.
 
 Every rank holds its share of the transformer and runs every denoising step. Rank 0 alone holds the text encoder and
@@ -16,6 +19,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import gc
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -25,7 +30,7 @@ import torch
 from PIL import Image
 
 from inference.common.magi2_config import Magi2Config
-from inference.infra import parallel
+from inference.infra import parallel, prof
 from inference.infra.checkpoint import load_model
 from inference.model.ear_vae import AudioVAE
 from inference.model.magi2 import Magi2Transformer
@@ -191,6 +196,7 @@ def denoise(
         return x if first_frame is None else torch.cat([first_frame.to(x), x[:, 1:]], dim=1)
 
     for i in range(steps):
+        began = time.time()
         video = hold(video)
         video_t = video_ts[i].repeat(T)
         if first_frame is not None:
@@ -198,7 +204,9 @@ def denoise(
         v_video, v_audio = seq.forward(model, video, video_t, audio, audio_t=float(audio_ts[i]))
         video = hold(video - v_video * (video_ts[i] - video_ts[i + 1]).to(video.device))
         audio = audio - v_audio * (audio_ts[i] - audio_ts[i + 1]).to(audio.device)
-        print_rank_0(f"[magi2] step {i + 1}/{steps}")
+        print_rank_0(f"[magi2] step {i + 1}/{steps} ({time.time() - began:.1f} s)", flush=True)
+        if prof.ON:
+            print_rank_0(f"[magi2]   {prof.report()}")
     return video, audio
 
 
@@ -208,21 +216,50 @@ def denoise(
 
 
 class Magi2Pipeline:
-    def __init__(self, config: Magi2Config, device: torch.device) -> None:
+    def __init__(self, config: Magi2Config, device: torch.device, stage: str = "all") -> None:
+        """``stage``: "all" (the release's single run), "encode" (one process: text encoder and VAE encoders only,
+        conditions are written to files) or "generate" (every rank: transformer and decoders, conditions are read)."""
         ec = config.evaluation_config
-        self.config, self.ec, self.device = config, ec, device
+        self.config, self.ec, self.device, self.stage = config, ec, device, stage
 
-        print_rank_0("[magi2] loading the transformer")
-        self.model = load_model(config.arch_config, ec.model_path, device)
+        self.model = None
+        if stage != "encode":
+            print_rank_0("[magi2] loading the transformer")
+            self.model = load_model(config.arch_config, ec.model_path, device)
 
         if parallel.is_main():
-            self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
-            self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float32)
-            if ec.video_decoder == "turbo":
+            if stage != "generate":
+                self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
+            # The Wan VAE encodes pictures (stages "all" / "encode") and is the slow decoder; the generate stage with
+            # the turbo decoder never calls it, and its memory is wanted there.
+            if stage != "generate" or ec.video_decoder != "turbo":
+                self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float32)
+            if ec.video_decoder == "turbo" and stage != "encode":
                 self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
             self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
+
+    # Two-stage runs: the conditions of a request, kept in a file between the stages
+
+    @staticmethod
+    def _geometry(request: Request) -> tuple[int, int]:
+        if request.resolution not in SIZES:
+            raise ValueError(f"resolution {request.resolution!r} not in {list(SIZES)}")
+        if request.aspect_ratio not in ASPECT_RATIOS:
+            raise ValueError(f"aspect ratio {request.aspect_ratio!r} not in {list(ASPECT_RATIOS)}")
+        if request.fps not in FRAME_RATES:
+            raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
+        return SIZES[request.resolution][request.aspect_ratio]
+
+    def encode_to(self, request: Request, path: str) -> None:
+        """Stage "encode": write the conditions of ``request`` to ``path``."""
+        width, height = self._geometry(request)
+        cond = self._encode_conditions(request, width, height)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        torch.save(cond, path + ".part")
+        os.replace(path + ".part", path)
+        print_rank_0(f"[magi2] conditions saved to {path}")
 
     # Rank 0: encoders
 
@@ -288,23 +325,25 @@ class Magi2Pipeline:
     # Generation
 
     @torch.no_grad()
-    def generate(self, request: Request) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    def generate(
+        self, request: Request, cond_path: Optional[str] = None, last: bool = False
+    ) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """Run one request on every rank. Rank 0 returns (frames [T, H, W, 3] uint8 at ``request.fps``, audio
-        [S, 2]); the other ranks return None."""
-        if request.resolution not in SIZES:
-            raise ValueError(f"resolution {request.resolution!r} not in {list(SIZES)}")
-        if request.aspect_ratio not in ASPECT_RATIOS:
-            raise ValueError(f"aspect ratio {request.aspect_ratio!r} not in {list(ASPECT_RATIOS)}")
-        if request.fps not in FRAME_RATES:
-            raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
+        [S, 2]); the other ranks return None. Stage "generate" reads the conditions from ``cond_path``. With ``last``
+        (no request follows) rank 0 gives up the transformer before decoding, so the decoders have its memory."""
         dev, ec = self.device, self.ec
-        width, height = SIZES[request.resolution][request.aspect_ratio]
+        width, height = self._geometry(request)
         T, A = latent_lengths(request.seconds, request.fps, ec.vae_stride[0])
         print_rank_0(
             f"[magi2] {width}x{height} at {request.fps:g} fps, {T} video / {A} audio latents, seed {request.seed}"
         )
 
-        cond = self._encode_conditions(request, width, height) if parallel.is_main() else None
+        cond = None
+        if parallel.is_main():
+            if self.stage == "generate":
+                cond = torch.load(cond_path, map_location="cpu", weights_only=True)
+            else:
+                cond = self._encode_conditions(request, width, height)
         cond = parallel.broadcast_object(cond)
 
         def to(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -340,15 +379,20 @@ class Magi2Pipeline:
         )
         del seq
         print_mem_info_rank_0("[magi2] denoising done")
+        if last and parallel.is_main():
+            self.model = None
+            gc.collect()
+        torch.cuda.empty_cache()
 
         if not parallel.is_main():
             return None
         return self._decode_video(video, tail_frames(request.fps)), self._decode_audio(audio)
 
-    def run(self, request: Request, output_path: str) -> None:
-        result = self.generate(request)
+    def run(self, request: Request, output_path: str, cond_path: Optional[str] = None, last: bool = False) -> None:
+        began = time.time()
+        result = self.generate(request, cond_path, last=last)
         if result is not None:
             frames, waveform = result
             save_video(output_path, frames, request.fps, waveform, self.audio_vae.sample_rate)
-            print_rank_0(f"[magi2] saved {output_path}")
+            print_rank_0(f"[magi2] saved {output_path} ({time.time() - began:.0f} s for this video)")
         parallel.barrier()

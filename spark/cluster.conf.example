@@ -1,0 +1,6 @@
+# The cluster, as the scripts see it. Copy to ~/magi2/cluster.conf on every Spark and edit.
+HEAD=10.0.0.1                                          # cluster-link address of the head Spark (rank 0; it holds the weights)
+WORKERS="user@10.0.0.2 user@10.0.0.3 user@10.0.0.4"    # ssh targets of ranks 1-3, reachable from the head without a password
+IF=enP2p1s0f0np0                                       # network interface of the cluster link
+HCA=roceP2p1s0f0                                       # RoCE device of that interface (see ibv_devices)
+RANGE=10.0.0.0/24                                      # address range of the cluster link

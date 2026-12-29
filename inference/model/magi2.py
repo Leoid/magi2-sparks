@@ -1,6 +1,9 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
+#
+# Modified for the 4-Spark port: NVFP4 weights stay packed and are expanded per use (inference.infra.nvfp4), and
+# attention goes through inference.infra.attn (no flash-attn package needed). The bf16 path is unchanged.
 
 """The MAGI-2 diffusion transformer.
 
@@ -20,15 +23,17 @@ parallel). Parameter names follow the released checkpoints.
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
 from torch import nn
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
-from inference.infra import parallel
+from inference.infra import kernels, nvfp4, parallel
+from inference.infra.prof import timed
+from inference.infra.attn import attention_with_sinks
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -77,18 +82,45 @@ class RMSNorm(nn.Module):
         return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
+# Routed experts, NVFP4 path: tokens (padded) per group of experts, and experts per group.
+_MOE_GROUP_ROWS = int(os.environ.get("MAGI2_MOE_ROWS") or "131072")
+_MOE_GROUP_MAX = 128
+
+
+def _pad(n: int, multiple: int) -> int:
+    return -(-n // multiple) * multiple
+
+
 class GroupedLinear(nn.Module):
     """A bias-free linear with one weight per modality ([E * out, in]) over modality-sorted rows."""
 
-    def __init__(self, in_features: int, out_features: int, num_modality: int = 1, dtype: torch.dtype = torch.bfloat16):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        num_modality: int = 1,
+        dtype: torch.dtype = torch.bfloat16,
+        quant: bool = False,
+    ):
         super().__init__()
         self.in_features, self.out_features, self.num_modality = in_features, out_features, num_modality
-        self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+        self.quant = quant
+        rows = num_modality * out_features
+        if quant:
+            # NVFP4, packed: expanded to bf16 only while this layer runs.
+            self.register_buffer("qweight", torch.empty(rows, in_features // 2, dtype=torch.uint8))
+            self.register_buffer("qblock", torch.empty(_pad(rows, 128), _pad(in_features // 16, 4), dtype=torch.float8_e4m3fn))
+            self.register_buffer("qscale", torch.empty((), dtype=torch.float32))
+        else:
+            self.weight = nn.Parameter(torch.empty(rows, in_features, dtype=dtype))
+
+    def _weight(self) -> torch.Tensor:
+        return nvfp4.dequant(self.qweight, self.qblock, self.qscale) if self.quant else self.weight
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
         if self.num_modality == 1:
-            return F.linear(x, self.weight)
-        weight = self.weight.view(self.num_modality, self.out_features, self.in_features)
+            return F.linear(x, self._weight())
+        weight = self._weight().view(self.num_modality, self.out_features, self.in_features)
         out = x.new_empty(x.shape[0], self.out_features)
         for i, (rows, out_rows) in enumerate(zip(x.split(sizes), out.split(sizes))):
             if rows.shape[0]:
@@ -120,22 +152,6 @@ def apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int) -> torch.Tensor:
-    """Softmax attention of every one of the first ``valid`` rows over the same rows; q [S, H, D], k / v [S, G, D]
-    bf16 (G divides H: grouped-query attention), sinks [H] fp32 logits that join every row's softmax but carry no
-    value. Padding rows output zeros.
-
-    A sink only rescales a row's output: by softmax mass ``exp(lse) / (exp(lse) + exp(sink))``, i.e.
-    ``sigmoid(lse - sink)``, from the log-sum-exp FlashAttention returns."""
-    S, H, D = q.shape
-    out, lse, _ = flash_attn_func(
-        q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, return_attn_probs=True
-    )
-    weight = torch.sigmoid(lse[0].T - sinks.float())
-    out = out[0].float() * weight[..., None]
-    return torch.cat([out.to(q.dtype), out.new_zeros(S - valid, H, D, dtype=q.dtype)])
-
-
 class Attention(nn.Module):
     def __init__(self, config: ModelConfig, num_modality: int) -> None:
         super().__init__()
@@ -144,8 +160,8 @@ class Attention(nn.Module):
         self.q_size, self.kv_size = self.num_heads_q * D, self.num_heads_kv * D
         self.pre_norm = RMSNorm(hidden, num_modality)
         self.linear_g = GroupedLinear(hidden, self.num_heads_q, num_modality, dtype=torch.float32)
-        self.linear_qkv = GroupedLinear(hidden, self.q_size + 2 * self.kv_size, num_modality)
-        self.linear_proj = GroupedLinear(self.q_size, hidden, num_modality)
+        self.linear_qkv = GroupedLinear(hidden, self.q_size + 2 * self.kv_size, num_modality, quant=config.nvfp4_dense)
+        self.linear_proj = GroupedLinear(self.q_size, hidden, num_modality, quant=config.nvfp4_dense)
         self.sinks = nn.Parameter(torch.empty(self.num_heads_q, dtype=torch.float32))
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
@@ -160,9 +176,13 @@ class Attention(nn.Module):
         k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
         v = v.reshape(rows, G, D)[ctx.inv_perm]
 
-        q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
+        with timed("(attention exchange)"):
+            q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
         sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
-        out = parallel.head_to_seq(attention_with_sinks(q, k, v, sinks, ctx.valid))
+        with timed("(attention kernel)"):
+            out = attention_with_sinks(q, k, v, sinks, ctx.valid)
+        with timed("(attention exchange)"):
+            out = parallel.head_to_seq(out)
 
         gate = torch.sigmoid(g).view(rows, H)
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
@@ -175,11 +195,11 @@ class Attention(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, hidden: int, intermediate: int, num_modality: int) -> None:
+    def __init__(self, hidden: int, intermediate: int, num_modality: int, quant: bool = False) -> None:
         super().__init__()
         self.pre_norm = RMSNorm(hidden, num_modality)
-        self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality)
-        self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
+        self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality, quant=quant)
+        self.down_proj = GroupedLinear(intermediate, hidden, num_modality, quant=quant)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
@@ -194,8 +214,9 @@ class MultiHeadMoE(nn.Module):
     Expert parallel: the heads, padded with zero heads to a multiple of the world size, are split over the ranks; the
     router holds every head, the expert weights only this rank's heads."""
 
-    def __init__(self, hidden: int, config: MoEConfig) -> None:
+    def __init__(self, hidden: int, config: MoEConfig, quant: bool = False) -> None:
         super().__init__()
+        self.quant = quant
         ws, r = parallel.world_size(), parallel.rank()
         if hidden % config.num_heads:
             raise ValueError(f"MoE hidden {hidden} does not split into {config.num_heads} heads")
@@ -211,12 +232,29 @@ class MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.padded_heads * E, d, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.padded_heads * E, dtype=torch.float32))
         # Per expert: gate rows, then up rows.
-        self.W_gate_up = nn.Parameter(torch.empty(lE, 2 * f, d, dtype=torch.bfloat16))
-        self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
+        if quant:
+            u8, f8 = torch.uint8, torch.float8_e4m3fn
+            self.register_buffer("W_gate_up_q", torch.empty(lE, 2 * f, d // 2, dtype=u8))
+            self.register_buffer("W_gate_up_b", torch.empty(lE, _pad(2 * f, 128), _pad(d // 16, 4), dtype=f8))
+            self.register_buffer("W_gate_up_s", torch.empty(lE, dtype=torch.float32))
+            self.register_buffer("W_down_q", torch.empty(lE, d, f // 2, dtype=u8))
+            self.register_buffer("W_down_b", torch.empty(lE, _pad(d, 128), _pad(f // 16, 4), dtype=f8))
+            self.register_buffer("W_down_s", torch.empty(lE, dtype=torch.float32))
+            # Stacking several experts' packed matrices keeps the block-scale tiling only at these sizes.
+            self.stackable = not ((2 * f) % 128 or d % 128 or (d // 16) % 4 or (f // 16) % 4)
+            if os.environ.get("MAGI2_MOE") == "loop":  # the release's own loop
+                self.stackable = False
+        else:
+            self.W_gate_up = nn.Parameter(torch.empty(lE, 2 * f, d, dtype=torch.bfloat16))
+            self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
 
     def _expert_weights(self, i: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(gate [d, f], up [d, f], down [f, d]) of local expert ``i``."""
         f = self.d_expert
+        if self.quant:
+            gate_up = nvfp4.dequant(self.W_gate_up_q[i], self.W_gate_up_b[i], self.W_gate_up_s[i])
+            down = nvfp4.dequant(self.W_down_q[i], self.W_down_b[i], self.W_down_s[i])
+            return gate_up[:f].t(), gate_up[f:].t(), down.t()
         return self.W_gate_up[i, :f].t(), self.W_gate_up[i, f:].t(), self.W_down[i].t()
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -254,13 +292,76 @@ class MultiHeadMoE(nn.Module):
             out[:, h].index_add_(0, tokens, outputs.float() * weights[:, None])
         return out.to(x.dtype)
 
+    def _decode_group(self, name: str, experts: torch.Tensor) -> torch.Tensor:
+        """Weights of the local ``experts`` [g] without their per-expert scale, [g, rows, cols] bf16: the packed
+        matrices are stacked into one tall matrix, so the group costs one decode. (Unscaled, every value is exact in
+        bf16; the scale is applied to the products instead.)"""
+        packed = getattr(self, name + "_q")[experts]
+        block = getattr(self, name + "_b").view(torch.uint8)[experts]
+        g, rows, half = packed.shape
+        one = torch.ones((), dtype=torch.float32, device=packed.device)
+        flat = nvfp4.dequant(packed.view(g * rows, half), block.view(g * rows, -1).view(torch.float8_e4m3fn), one)
+        return flat.view(g, rows, 2 * half)
+
+    def _experts_packed(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """:meth:`_experts` for NVFP4 weights (4-Spark port): the same sum, arranged for this GPU. The tokens, sorted
+        by expert, are taken in chunks of whole experts; per chunk the experts are decoded together, every expert's
+        product is written straight into one buffer, and the SwiGLU between the two products is one fused pass."""
+        S, lH, d = x.shape
+        E, f, k = self.num_experts, self.d_expert, self.top_k
+        out = torch.zeros(S, lH, d, dtype=torch.float32, device=x.device)
+        for h in range(lH):
+            if self.head_start + h >= self.num_heads:
+                continue
+            flat = ids[h].flatten()
+            order = torch.argsort(flat, stable=True)
+            tokens = order // k
+            weights = probs[h].flatten()[order]
+            inputs = x[:, h].index_select(0, tokens)
+            counts = torch.bincount(flat, minlength=E)
+            sizes = counts.tolist()
+            up_scale = self.W_gate_up_s[h * E : (h + 1) * E].repeat_interleave(counts)
+            down_scale = self.W_down_s[h * E : (h + 1) * E].repeat_interleave(counts) * weights
+            first, row = 0, 0
+            while first < E:
+                # a chunk: experts [first, last) with rows [row, end)
+                last, end, used = first, row, 0
+                while last < E and (used == 0 or (end - row + sizes[last] <= _MOE_GROUP_ROWS and used < _MOE_GROUP_MAX)):
+                    end += sizes[last]
+                    used += sizes[last] > 0
+                    last += 1
+                if end > row:
+                    experts = [e for e in range(first, last) if sizes[e]]
+                    local = torch.tensor(experts, device=x.device) + h * E
+                    w_up = self._decode_group("W_gate_up", local)
+                    gate_up = torch.empty(end - row, 2 * f, dtype=x.dtype, device=x.device)
+                    at = 0
+                    for j, e in enumerate(experts):
+                        torch.mm(inputs[row + at : row + at + sizes[e]], w_up[j].t(), out=gate_up[at : at + sizes[e]])
+                        at += sizes[e]
+                    del w_up
+                    hidden = kernels.swiglu_scaled(gate_up, up_scale[row:end])
+                    del gate_up
+                    w_down = self._decode_group("W_down", local)
+                    result = torch.empty(end - row, d, dtype=x.dtype, device=x.device)
+                    at = 0
+                    for j, e in enumerate(experts):
+                        torch.mm(hidden[at : at + sizes[e]], w_down[j].t(), out=result[at : at + sizes[e]])
+                        at += sizes[e]
+                    del w_down, hidden
+                    out[:, h].index_add_(0, tokens[row:end], result.float().mul_(down_scale[row:end, None]))
+                first, row = last, end
+        return out.to(x.dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s = x.shape[0]
         heads = x.view(s, self.num_heads, self.d_head)
         if self.padded_heads > self.num_heads:
             heads = torch.cat([heads, heads.new_zeros(s, self.padded_heads - self.num_heads, self.d_head)], dim=1)
         heads = parallel.seq_to_head(heads)
-        out = self._experts(heads, *self._route(heads))
+        with timed("(routed experts)"):
+            routed = self._route(heads)
+            out = (self._experts_packed if self.quant and self.stackable else self._experts)(heads, *routed)
         out = parallel.head_to_seq(out)
         return out[:, : self.num_heads].reshape(s, -1)
 
@@ -274,14 +375,15 @@ class MoELayer(nn.Module):
         hidden, moe = config.hidden_size, config.moe_config
         mid = moe.split_merge_intermediate_size or hidden
         self.pre_norm = RMSNorm(hidden, NUM_MODALITY)
-        self.split_linear = GroupedLinear(hidden, mid)
-        self.merge_linear = GroupedLinear(mid, hidden)
-        self.moe_mlp = MultiHeadMoE(mid, moe)
+        q = config.nvfp4_dense
+        self.split_linear = GroupedLinear(hidden, mid, quant=q)
+        self.merge_linear = GroupedLinear(mid, hidden, quant=q)
+        self.moe_mlp = MultiHeadMoE(mid, moe, quant=config.nvfp4)
         shared, specific = moe.shared_expert_intermediate_size, moe.modality_specific_expert_intermediate_size
-        self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared)
-        self.shared_down_proj = GroupedLinear(shared, hidden)
-        self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, NUM_MODALITY)
-        self.modality_down_proj = GroupedLinear(specific, hidden, NUM_MODALITY)
+        self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared, quant=q)
+        self.shared_down_proj = GroupedLinear(shared, hidden, quant=q)
+        self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, NUM_MODALITY, quant=q)
+        self.modality_down_proj = GroupedLinear(specific, hidden, NUM_MODALITY, quant=q)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
@@ -341,16 +443,20 @@ class TransformerLayer(nn.Module):
         if layer_idx in config.moe_config.moe_layers:
             self.mlp = MoELayer(config)
         else:
-            self.mlp = MLP(c, config.intermediate_size, num_modality)
+            self.mlp = MLP(c, config.intermediate_size, num_modality, quant=config.nvfp4_dense)
         self.mhc_attn = HyperConnection(n, c, num_modality)
         self.mhc_mlp = HyperConnection(n, c, num_modality)
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         s = x.view(x.shape[0], self.n, -1)
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
-        s = HyperConnection.post(s, self.attention(inp, rope, ctx), h_post, h_res)
+        with timed("attention"):
+            branch = self.attention(inp, rope, ctx)
+        s = HyperConnection.post(s, branch, h_post, h_res)
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
-        s = HyperConnection.post(s, self.mlp(inp, ctx), h_post, h_res)
+        with timed("mlp"):
+            branch = self.mlp(inp, ctx)
+        s = HyperConnection.post(s, branch, h_post, h_res)
         return s.reshape(x.shape[0], -1)
 
 

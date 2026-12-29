@@ -17,7 +17,9 @@ text placeholder, the waveform reaches the DiT through the audio VAE.
 from __future__ import annotations
 
 import math
+import os
 import subprocess
+import time
 from typing import Any
 
 import torch
@@ -92,6 +94,69 @@ def _find(ids: list[int], needle: list[int], after: int = 0) -> int:
     raise ValueError(f"missing Qwen marker {needle}")
 
 
+def _load_direct(model_path: str, device: torch.device | str):
+    """Qwen3.5 built empty and filled tensor by tensor from the safetensors files straight onto ``device`` (4-Spark
+    port). Same weights and dtype as ``from_pretrained(dtype=bfloat16).to(device)``, which first maps the whole
+    model on the host and then moves it at ~250 MB/s on this machine."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from transformers import AutoConfig, Qwen3_5Model
+
+    from inference.infra.source import LocalSource, Shards
+
+    start = time.time()
+    config = AutoConfig.from_pretrained(model_path, local_files_only=True, attn_implementation="sdpa")
+    with torch.device("meta"):
+        model = Qwen3_5Model(config)
+    shards = Shards(LocalSource(model_path))
+    state = list(model.state_dict())
+    missing = [name for name in state if "model." + name not in shards]
+    if missing:
+        raise ValueError(f"the text encoder files lack {len(missing)} tensors, e.g. {missing[0]}")
+
+    def place(name: str, tensor: torch.Tensor) -> None:
+        owner, _, leaf = name.rpartition(".")
+        module = model.get_submodule(owner)
+        if leaf in module._parameters:
+            module._parameters[leaf] = torch.nn.Parameter(tensor, requires_grad=False)
+        else:
+            module._buffers[leaf] = tensor
+
+    def load(name: str) -> int:
+        tensor = shards.read("model." + name)
+        expect = model.get_parameter(name).shape if name in params else model.get_buffer(name).shape
+        if tensor.shape != expect:
+            raise ValueError(f"{name}: file has {tuple(tensor.shape)}, the model {tuple(expect)}")
+        if tensor.is_floating_point():
+            tensor = tensor.to(device=device, dtype=torch.bfloat16)
+        place(name, tensor.to(device))
+        return tensor.numel() * tensor.element_size()
+
+    params = {name for name, _ in model.named_parameters()}
+    with ThreadPoolExecutor(int(os.environ.get("MAGI2_TE_THREADS") or "4")) as pool:
+        total = sum(pool.map(load, state))
+    # Tables the model computes when built (not in the files): rebuilt for real.
+    for name, buffer in list(model.named_buffers()):
+        if buffer.is_meta:
+            owner, _, leaf = name.rpartition(".")
+            module = model.get_submodule(owner)
+            # Built as from_pretrained(dtype=bfloat16) builds them (bf16 as the default dtype while constructing)
+            # and left in the dtype that gives: the rotary frequencies are float32 there, and must stay so.
+            default = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+            try:
+                fresh = type(module)(module.config)
+            finally:
+                torch.set_default_dtype(default)
+            for key, value in fresh.named_buffers():
+                module._buffers[key] = value.to(device)
+    left = [name for name, t in [*model.named_parameters(), *model.named_buffers()] if t.is_meta]
+    if left:
+        raise ValueError(f"text encoder tensors left unloaded: {left[:3]}")
+    print(f"[magi2] text encoder: {len(state)} tensors ({total / 2**30:.1f} GiB) in {time.time() - start:.0f} s", flush=True)
+    return model
+
+
 class JointTextEncoder:
     """Qwen3.5 features of the prompt, read with the reference media in context. With ``offload`` the weights stay
     on the host and move to ``device`` only while :meth:`encode` runs."""
@@ -108,16 +173,21 @@ class JointTextEncoder:
             )
         self.device, self.offload = device, offload
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True
-        )
+        direct = not offload and os.environ.get("MAGI2_TE_DIRECT") != "0"
+        if direct:
+            self.model = _load_direct(model_path, device)
+        else:
+            self.model = Qwen3_5Model.from_pretrained(
+                model_path, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True
+            )
         text = self.model.config.text_config
         if text.num_hidden_layers != 64 or text.hidden_size != FEATURE_DIM:
             raise ValueError("the text encoder must be Qwen3.5-27B: 64 decoder layers of width 5120")
         self.model = self.model.eval().requires_grad_(False)
         # Moving to the device keeps these host tensors, so offloading only has to point the module back at them.
-        self._host = {name: t.data for name, t in self._tensors()}
-        if not offload:
+        # (4-Spark port: only when offloading; on unified memory the kept host copy would double the footprint.)
+        self._host = {name: t.data for name, t in self._tensors()} if offload else {}
+        if not offload and not direct:
             self.model.to(device)
 
     def _tensors(self):
